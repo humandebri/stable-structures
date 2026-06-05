@@ -4,6 +4,7 @@ use crate::Memory;
 extern "C" {
     pub fn stable64_size() -> u64;
     pub fn stable64_grow(additional_pages: u64) -> i64;
+    pub fn stable64_shrink(additional_pages: u64) -> i64;
     pub fn stable64_read(dst: u64, offset: u64, size: u64);
     pub fn stable64_write(offset: u64, src: u64, size: u64);
 }
@@ -22,6 +23,12 @@ impl Memory for Ic0StableMemory {
     fn grow(&self, pages: u64) -> i64 {
         // SAFETY: This is safe because of the ic0 api guarantees.
         unsafe { stable64_grow(pages) }
+    }
+
+    #[inline]
+    fn shrink(&self, pages: u64) -> i64 {
+        // SAFETY: This is safe because of the ic0 api guarantees.
+        unsafe { stable64_shrink(pages) }
     }
 
     #[inline]

@@ -124,3 +124,21 @@ fn test_vector_memory_read() {
         }
     }
 }
+
+#[test]
+fn test_vector_memory_shrink() {
+    let memory = VectorMemory::default();
+
+    assert_eq!(memory.grow(2), 0);
+    memory.write(WASM_PAGE_SIZE, &[1, 2, 3]);
+
+    assert_eq!(memory.shrink(1), 2);
+    assert_eq!(memory.size(), 1);
+    assert_eq!(memory.shrink(2), -1);
+    assert_eq!(memory.size(), 1);
+
+    assert_eq!(memory.grow(1), 1);
+    let mut buf = [1; 3];
+    memory.read(WASM_PAGE_SIZE, &mut buf);
+    assert_eq!(buf, [0, 0, 0]);
+}

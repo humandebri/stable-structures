@@ -213,6 +213,10 @@ impl<M: Memory> Memory for VirtualMemory<M> {
         self.memory_manager.borrow_mut().grow(self.id, pages)
     }
 
+    fn shrink(&self, pages: u64) -> i64 {
+        self.memory_manager.borrow_mut().shrink(self.id, pages)
+    }
+
     fn read(&self, offset: u64, dst: &mut [u8]) {
         self.memory_manager
             .borrow()
@@ -384,6 +388,82 @@ impl<M: Memory> MemoryManagerInner<M> {
         // Update the header and return the old size.
         self.save_header();
         old_size as i64
+    }
+
+    /// Shrinks the memory with the given id by the given number of pages.
+    ///
+    /// Buckets released from the logical tail are marked unallocated. The
+    /// underlying memory is physically shrunk only when those released buckets
+    /// form the global tail of the managed memory.
+    fn shrink(&mut self, id: MemoryId, pages: u64) -> i64 {
+        let old_size = self.memory_size(id);
+        let Some(new_size) = old_size.checked_sub(pages) else {
+            return -1;
+        };
+
+        let current_buckets = self.num_buckets_needed(old_size);
+        let required_buckets = self.num_buckets_needed(new_size);
+        let buckets_to_free = current_buckets - required_buckets;
+
+        if buckets_to_free == 0 {
+            self.zero_virtual_pages(id, new_size, old_size - new_size);
+            self.memory_sizes_in_pages[id.0 as usize] = new_size;
+            self.save_header();
+            return old_size as i64;
+        }
+
+        let memory_bucket = &self.memory_buckets[id.0 as usize];
+        let freed_buckets =
+            memory_bucket[required_buckets as usize..current_buckets as usize].to_vec();
+
+        let mut new_allocated_buckets = self.allocated_buckets;
+        while new_allocated_buckets > 0 {
+            let tail_bucket = BucketId(new_allocated_buckets - 1);
+            if !freed_buckets.contains(&tail_bucket) {
+                break;
+            }
+
+            new_allocated_buckets -= 1;
+        }
+
+        let old_underlying_size = self.memory.size();
+        let new_underlying_size = BUCKETS_OFFSET_IN_PAGES
+            + self.bucket_size_in_pages as u64 * new_allocated_buckets as u64;
+        let pages_to_shrink = old_underlying_size.saturating_sub(new_underlying_size);
+
+        if pages_to_shrink > 0 && self.memory.shrink(pages_to_shrink) == -1 {
+            return -1;
+        }
+
+        let retained_capacity_pages = required_buckets * self.bucket_size_in_pages as u64;
+        let zeroed_pages = old_size
+            .min(retained_capacity_pages)
+            .saturating_sub(new_size);
+        self.zero_virtual_pages(id, new_size, zeroed_pages);
+
+        for bucket in &freed_buckets {
+            write(
+                &self.memory,
+                bucket_allocations_address(*bucket).get(),
+                &[UNALLOCATED_BUCKET_MARKER],
+            );
+        }
+
+        self.memory_buckets[id.0 as usize].truncate(required_buckets as usize);
+        self.memory_sizes_in_pages[id.0 as usize] = new_size;
+        self.allocated_buckets = new_allocated_buckets;
+        self.save_header();
+
+        old_size as i64
+    }
+
+    fn zero_virtual_pages(&self, id: MemoryId, start_page: u64, pages: u64) {
+        let zero_page = vec![0; WASM_PAGE_SIZE as usize];
+        let bucket_cache = BucketCache::new();
+
+        for page in start_page..start_page + pages {
+            self.write(id, page * WASM_PAGE_SIZE, &zero_page, &bucket_cache);
+        }
     }
 
     fn write(&self, id: MemoryId, offset: u64, src: &[u8], bucket_cache: &BucketCache) {
@@ -723,6 +803,75 @@ mod test {
 
         // + 1 is for the header.
         assert_eq!(mem.size(), 2 * BUCKET_SIZE_IN_PAGES + 1);
+    }
+
+    #[test]
+    fn shrink_tail_virtual_memory_reclaims_underlying_pages() {
+        let mem = make_memory();
+        let mem_mgr = MemoryManager::init_with_bucket_size(mem.clone(), 1);
+        let memory = mem_mgr.get(MemoryId(0));
+
+        assert_eq!(memory.grow(2), 0);
+        assert_eq!(mem.size(), BUCKETS_OFFSET_IN_PAGES + 2);
+
+        assert_eq!(memory.shrink(1), 2);
+
+        assert_eq!(memory.size(), 1);
+        assert_eq!(mem.size(), BUCKETS_OFFSET_IN_PAGES + 1);
+        assert_eq!(mem_mgr.inner.borrow().allocated_buckets, 1);
+        assert_eq!(mem_mgr.inner.borrow().memory_buckets[0], vec![BucketId(0)]);
+    }
+
+    #[test]
+    fn shrink_non_tail_virtual_memory_keeps_underlying_pages() {
+        let mem = make_memory();
+        let mem_mgr = MemoryManager::init_with_bucket_size(mem.clone(), 1);
+        let memory_0 = mem_mgr.get(MemoryId(0));
+        let memory_1 = mem_mgr.get(MemoryId(1));
+
+        assert_eq!(memory_0.grow(1), 0);
+        assert_eq!(memory_1.grow(1), 0);
+        memory_1.write(0, &[4, 5, 6]);
+
+        assert_eq!(memory_0.shrink(1), 1);
+
+        assert_eq!(memory_0.size(), 0);
+        assert_eq!(memory_1.size(), 1);
+        assert_eq!(mem.size(), BUCKETS_OFFSET_IN_PAGES + 2);
+        assert_eq!(mem_mgr.inner.borrow().allocated_buckets, 2);
+        assert!(mem_mgr.inner.borrow().memory_buckets[0].is_empty());
+        assert_eq!(mem_mgr.inner.borrow().memory_buckets[1], vec![BucketId(1)]);
+
+        let mut bytes = [0; 3];
+        memory_1.read(0, &mut bytes);
+        assert_eq!(bytes, [4, 5, 6]);
+    }
+
+    #[test]
+    fn shrink_virtual_memory_fails_when_pages_exceed_size() {
+        let mem_mgr = MemoryManager::init_with_bucket_size(make_memory(), 1);
+        let memory = mem_mgr.get(MemoryId(0));
+
+        assert_eq!(memory.grow(1), 0);
+        assert_eq!(memory.shrink(2), -1);
+        assert_eq!(memory.size(), 1);
+        assert_eq!(mem_mgr.inner.borrow().allocated_buckets, 1);
+    }
+
+    #[test]
+    fn shrink_virtual_memory_zeroes_regrown_pages_in_retained_bucket() {
+        let mem_mgr = MemoryManager::init_with_bucket_size(make_memory(), 4);
+        let memory = mem_mgr.get(MemoryId(0));
+
+        assert_eq!(memory.grow(2), 0);
+        memory.write(WASM_PAGE_SIZE, &[7, 8, 9]);
+
+        assert_eq!(memory.shrink(1), 2);
+        assert_eq!(memory.grow(1), 1);
+
+        let mut bytes = [1; 3];
+        memory.read(WASM_PAGE_SIZE, &mut bytes);
+        assert_eq!(bytes, [0, 0, 0]);
     }
 
     #[test]

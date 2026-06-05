@@ -35,6 +35,20 @@ impl Memory for FileMemory {
         previous_size as i64
     }
 
+    fn shrink(&self, pages: u64) -> i64 {
+        let previous_size = self.size();
+        let Some(new_size) = previous_size.checked_sub(pages) else {
+            return -1;
+        };
+
+        self.0
+            .borrow()
+            .set_len(new_size * WASM_PAGE_SIZE)
+            .expect("shrink must succeed");
+        assert_eq!(self.size(), new_size);
+        previous_size as i64
+    }
+
     fn read(&self, offset: u64, dst: &mut [u8]) {
         self.0
             .borrow_mut()
@@ -92,5 +106,18 @@ mod test {
             file_mem.read(0, &mut buf);
             assert_eq!(buf.as_slice(), vec_mem.borrow().as_slice());
         });
+    }
+
+    #[test]
+    fn shrink_truncates_file_memory() {
+        let memory = make_file_memory();
+
+        assert_eq!(memory.grow(2), 0);
+        memory.write(WASM_PAGE_SIZE, &[1, 2, 3]);
+
+        assert_eq!(memory.shrink(1), 2);
+        assert_eq!(memory.size(), 1);
+        assert_eq!(memory.shrink(2), -1);
+        assert_eq!(memory.size(), 1);
     }
 }

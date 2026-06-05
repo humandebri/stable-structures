@@ -12,6 +12,10 @@ pub trait Memory {
     /// Returns the previous size, or -1 if the grow fails.
     fn grow(&self, pages: u64) -> i64;
 
+    /// Shrinks the memory from the logical tail.
+    /// Returns the previous size, or -1 if shrink is unsupported or fails.
+    fn shrink(&self, pages: u64) -> i64;
+
     /// Copies bytes from this memory to the heap (in Wasm, memory 0).
     /// Panics or traps if out of bounds.
     fn read(&self, offset: u64, dst: &mut [u8]);
@@ -25,6 +29,14 @@ pub trait Memory {
 The `Memory` trait intentionally models a [WebAssembly memory instance](https://webassembly.github.io/multi-memory/core/exec/runtime.html#memory-instances).
 This design choice ensures consistency with the interface of memories available to canisters.
 It also provides future compatibility with potential multi-memory support in canisters.
+
+## Shrinking memory
+
+`shrink(pages)` removes pages from the logical tail of a memory. The method returns the previous size on success and `-1` on failure. A failed shrink leaves the memory unchanged.
+
+The default implementation returns `-1`, so custom memory backends that do not support shrinking remain compatible. `Ic0StableMemory` maps this method to `ic0.stable64_shrink`, while `VectorMemory` and `FileMemory` truncate their backing storage.
+
+When called on a `VirtualMemory` from `MemoryManager`, shrink can reduce the virtual memory size. The underlying memory is physically reduced only when the released buckets are also at the global tail of the managed memory. Non-tail buckets become logically unavailable to that virtual memory, but they do not reduce the underlying memory size.
 
 ## Panics  
 

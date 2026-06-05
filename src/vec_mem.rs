@@ -27,6 +27,17 @@ impl Memory for RefCell<Vec<u8>> {
         }
     }
 
+    fn shrink(&self, pages: u64) -> i64 {
+        let size = self.size();
+        let Some(new_size) = size.checked_sub(pages) else {
+            return -1;
+        };
+
+        self.borrow_mut()
+            .truncate((new_size * WASM_PAGE_SIZE) as usize);
+        size as i64
+    }
+
     fn read(&self, offset: u64, dst: &mut [u8]) {
         let n = offset
             .checked_add(dst.len() as u64)
@@ -73,6 +84,9 @@ impl<M: Memory> Memory for Rc<M> {
     }
     fn grow(&self, pages: u64) -> i64 {
         self.deref().grow(pages)
+    }
+    fn shrink(&self, pages: u64) -> i64 {
+        self.deref().shrink(pages)
     }
     fn read(&self, offset: u64, dst: &mut [u8]) {
         self.deref().read(offset, dst)
