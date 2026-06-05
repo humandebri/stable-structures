@@ -61,6 +61,15 @@ pub trait Memory {
     /// memory could not be grown.
     fn grow(&self, pages: u64) -> i64;
 
+    /// Shrinks the memory by `pages` pages from the logical tail.
+    ///
+    /// Returns the previous size in pages on success, or -1 if the memory
+    /// could not be shrunk. The default implementation reports unsupported
+    /// shrink so existing custom memory implementations remain compatible.
+    fn shrink(&self, _pages: u64) -> i64 {
+        -1
+    }
+
     /// Copies `dst.len()` bytes from memory starting at `offset` into `dst`.
     ///
     /// Panics or traps if the read would go out of bounds.
